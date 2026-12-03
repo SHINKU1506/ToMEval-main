@@ -214,6 +214,22 @@ def _is_leaked(
     return False, None
 
 
+def _candidate_group_key(row: dict) -> Optional[str]:
+    """Return an atomic group key for paired (EmoBench EU) or counterfactual (SoMBench Q3) items."""
+    meta = row.get("meta") or {}
+    if not isinstance(meta, dict):
+        return None
+    cf_id = str(meta.get("counterfactual_group_id") or "").strip()
+    if cf_id:
+        return f"counterfactual::{cf_id}"
+    paired_id = str(meta.get("paired_group_id") or "").strip()
+    subset = str(meta.get("subset") or "").strip()
+    subtype = str(meta.get("question_subtype") or "").strip()
+    if paired_id and (subset == "emotional_understanding" or subtype in {"emotion", "cause"}):
+        return f"paired::{paired_id}"
+    return None
+
+
 def filter_candidates(
     candidates: List[dict],
     lsh,
@@ -222,14 +238,32 @@ def filter_candidates(
     num_perm: int = 128,
     ngram: int = 4,
 ) -> Tuple[List[dict], List[dict]]:
-    """返回 (passed, dropped)，dropped 里每条带 _drop_reason 字段。"""
-    passed, dropped = [], []
-    for cand in candidates:
+    """返回 (passed, dropped)，dropped 里每条带 _drop_reason 字段。
+
+    如果属于同一原子组（如 EmoBench EU 双问或 SoMBench Q3 对照组）的任一成员命中测试集泄漏，
+    则整组原子剔除，避免出现半对残缺样本。
+    """
+    direct_leaked: Dict[int, str] = {}
+    leaked_groups: Dict[str, str] = {}
+    for idx, cand in enumerate(candidates):
         leaked, reason = _is_leaked(cand, lsh, grams_map, threshold=threshold, num_perm=num_perm, ngram=ngram)
-        if leaked:
-            cand = dict(cand)
-            cand["_drop_reason"] = reason
-            dropped.append(cand)
+        if leaked and reason:
+            direct_leaked[idx] = reason
+            gkey = _candidate_group_key(cand)
+            if gkey and gkey not in leaked_groups:
+                leaked_groups[gkey] = reason
+
+    passed, dropped = [], []
+    for idx, cand in enumerate(candidates):
+        gkey = _candidate_group_key(cand)
+        if idx in direct_leaked:
+            cand_drop = dict(cand)
+            cand_drop["_drop_reason"] = direct_leaked[idx]
+            dropped.append(cand_drop)
+        elif gkey and gkey in leaked_groups:
+            cand_drop = dict(cand)
+            cand_drop["_drop_reason"] = f"group_member_leaked: {leaked_groups[gkey]}"
+            dropped.append(cand_drop)
         else:
             passed.append(cand)
     return passed, dropped
@@ -238,14 +272,8 @@ def filter_candidates(
 def deduplicate_internal(candidates: List[dict], threshold: float = 0.85, num_perm: int = 128, ngram: int = 4) -> Tuple[List[dict], List[dict]]:
     """内部去重：检测合成数据之间的相似样本
 
-    Args:
-        candidates: 候选样本列表
-        threshold: Jaccard 相似度阈值（默认 0.85，比测试集去重更严格）
-        num_perm: MinHash 排列数
-        ngram: n-gram 大小
-
-    Returns:
-        (unique, duplicates) 元组，duplicates 里每条带 _drop_reason 字段
+    同一原子组（paired_group_id / counterfactual_group_id）内的兄弟样本允许共享故事骨架，
+    相互之间不做去重；若某组任一成员与其他组重复，则整组原子剔除。
     """
     from datasketch import MinHash
 
@@ -254,9 +282,17 @@ def deduplicate_internal(candidates: List[dict], threshold: float = 0.85, num_pe
 
     unique: List[dict] = []
     duplicates: List[dict] = []
-    seen_hashes: List[Tuple[MinHash, FrozenSet[str], str]] = []  # (minhash, grams, sample_id)
+    seen_hashes: List[Tuple[MinHash, FrozenSet[str], str, Optional[str]]] = []  # (minhash, grams, sample_id, group_key)
+    dropped_groups: Dict[str, str] = {}
 
     for cand in tqdm(candidates, desc="Internal dedup", leave=False):
+        cand_group = _candidate_group_key(cand)
+        if cand_group and cand_group in dropped_groups:
+            cand_dup = dict(cand)
+            cand_dup["_drop_reason"] = f"group_member_duplicate: {dropped_groups[cand_group]}"
+            duplicates.append(cand_dup)
+            continue
+
         text = _build_text(cand)
         if not text:
             unique.append(cand)
@@ -266,25 +302,39 @@ def deduplicate_internal(candidates: List[dict], threshold: float = 0.85, num_pe
         cand_grams = frozenset(_char_ngrams(text, ngram))
         cand_id = cand.get("meta", {}).get("id", "unknown")
 
-        # 检查是否与已有样本重复
-        is_dup = False
-        for seen_mh, seen_grams, seen_id in seen_hashes:
-            # 先用 MinHash 快速筛选
+        # 检查是否与已有非同组样本重复
+        dup_reason: Optional[str] = None
+        for seen_mh, seen_grams, seen_id, seen_group in seen_hashes:
+            if cand_group and seen_group == cand_group:
+                continue
             if mh.jaccard(seen_mh) < threshold:
                 continue
-            # 精确 Jaccard 验证
             union = len(cand_grams | seen_grams)
             j = len(cand_grams & seen_grams) / union if union else 0.0
             if j >= threshold:
-                cand_dup = dict(cand)
-                cand_dup["_drop_reason"] = f"duplicate_of_{seen_id} (jaccard={j:.3f})"
-                duplicates.append(cand_dup)
-                is_dup = True
+                dup_reason = f"duplicate_of_{seen_id} (jaccard={j:.3f})"
                 break
 
-        if not is_dup:
+        if dup_reason is not None:
+            cand_dup = dict(cand)
+            cand_dup["_drop_reason"] = dup_reason
+            duplicates.append(cand_dup)
+            if cand_group:
+                dropped_groups[cand_group] = dup_reason
+                # 将同组之前已入池的兄弟样本一并移入 duplicates，保持组完整性
+                kept_unique: List[dict] = []
+                for prev in unique:
+                    if _candidate_group_key(prev) == cand_group:
+                        prev_dup = dict(prev)
+                        prev_dup["_drop_reason"] = f"group_member_duplicate: {dup_reason}"
+                        duplicates.append(prev_dup)
+                    else:
+                        kept_unique.append(prev)
+                unique = kept_unique
+                seen_hashes = [item for item in seen_hashes if item[3] != cand_group]
+        else:
             unique.append(cand)
-            seen_hashes.append((mh, cand_grams, cand_id))
+            seen_hashes.append((mh, cand_grams, cand_id, cand_group))
 
     return unique, duplicates
 

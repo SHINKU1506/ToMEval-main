@@ -1258,6 +1258,12 @@ def synthesize_from_reports(
                         if isinstance(meta, dict):
                             subtype = str(meta.get("question_subtype") or row_idx)
                             meta["id"] = f"synthetic_{dataset_name.lower()}_{r_idx:03d}_{s_idx}_{subtype}"
+                            if dataset_name == "EmoBench" and len(q_rows) > 1:
+                                meta["paired_group_id"] = f"synthetic_emobench_{r_idx:03d}_{s_idx}"
+                            if dataset_name == "SoMBench" and len(q_rows) > 1:
+                                group_id = f"synthetic_sombench_{r_idx:03d}_{s_idx}"
+                                meta["counterfactual_group_id"] = group_id
+                                meta["id"] = f"{group_id}_{row_idx}"
                             meta.setdefault("history", [])
                             meta["lang"] = str((reports[r_idx].get("_meta") or {}).get("lang") or "en")
                             meta["difficulty"] = pair_difficulty
@@ -1338,7 +1344,15 @@ def synthesize_from_reports(
                 gate_rows = [row for rows in gate_candidates.values() for row in rows]
                 solve_stats = difficulty_gate.evaluate(gate_rows, dataset_name)
                 for pair, q_rows in gate_candidates.items():
-                    row_stats = [solve_stats.get(str((r.get("meta") or {}).get("id"))) for r in q_rows]
+                    if dataset_name == "EmoBench" and len(q_rows) > 1:
+                        group_id = str((q_rows[0].get("meta") or {}).get("paired_group_id") or "")
+                        group_stat = solve_stats.get(group_id) if group_id else None
+                        if group_stat is not None:
+                            row_stats = [group_stat]
+                        else:
+                            row_stats = [solve_stats.get(str((r.get("meta") or {}).get("id"))) for r in q_rows]
+                    else:
+                        row_stats = [solve_stats.get(str((r.get("meta") or {}).get("id"))) for r in q_rows]
                     passed = all(difficulty_gate.passes(st) for st in row_stats)
                     reasons = []
                     for st in row_stats:
@@ -1353,6 +1367,8 @@ def synthesize_from_reports(
                         if "too_hard_or_unanswerable" in reasons
                         else ("too_easy" if "too_easy" in reasons else ("missing_eval_stats" if reasons else None))
                     )
+                    prior_state = last_failed.get(pair)
+                    re_gated = isinstance(prior_state, dict) and prior_state.get("gate_reason") == "quality_review_rejected"
                     gate_entry = {
                         "pair": list(pair),
                         "round": round_idx + 1,
@@ -1360,6 +1376,7 @@ def synthesize_from_reports(
                         "stats": row_stats,
                         "passed": passed,
                         "reason": gate_reason,
+                        "re_gated_after_review": re_gated,
                     }
                     gate_log.append(gate_entry)
                     valid_stats = [st for st in row_stats if st]
@@ -1394,13 +1411,25 @@ def synthesize_from_reports(
                     else:
                         picked = {}
                         solver_result = "no readable evaluation stats returned"
-                    last_failed[pair] = {
+                    failed_entry: Dict[str, Any] = {
                         "story": q_rows[0].get("story"),
                         "question": q_rows[0].get("question"),
                         "answer": q_rows[0].get("answer"),
                         "gate_reason": gate_reason or "too_easy",
                         "solver_result": solver_result,
                     }
+                    if len(q_rows) > 1:
+                        failed_entry["rows"] = [
+                            {
+                                "story": r.get("story"),
+                                "question": r.get("question"),
+                                "answer": r.get("answer"),
+                                "question_subtype": (r.get("meta") or {}).get("question_subtype", ""),
+                                "variant": (r.get("meta") or {}).get("variant", ""),
+                            }
+                            for r in q_rows
+                        ]
+                    last_failed[pair] = failed_entry
                     if picked.get("solver_trace"):
                         last_failed[pair]["solver_trace"] = picked["solver_trace"]
                     if picked.get("selected_option_counts"):
@@ -1412,6 +1441,7 @@ def synthesize_from_reports(
                 review_inputs = [
                     {
                         "row": item["q_rows"][0],
+                        "rows": item["q_rows"],
                         "report": reports[item["pair"][0]],
                         "gate_stats": item["picked"] or None,
                         "sibling_questions": _collect_sibling_variants(
@@ -1450,13 +1480,25 @@ def synthesize_from_reports(
                         if decision == "error"
                         else "quality_review_rejected"
                     )
-                    last_failed[pair] = {
+                    review_failed_entry: Dict[str, Any] = {
                         "story": q_rows[0].get("story"),
                         "question": q_rows[0].get("question"),
                         "answer": q_rows[0].get("answer"),
                         "gate_reason": review_reason,
                         "quality_review": verdict,
                     }
+                    if len(q_rows) > 1:
+                        review_failed_entry["rows"] = [
+                            {
+                                "story": r.get("story"),
+                                "question": r.get("question"),
+                                "answer": r.get("answer"),
+                                "question_subtype": (r.get("meta") or {}).get("question_subtype", ""),
+                                "variant": (r.get("meta") or {}).get("variant", ""),
+                            }
+                            for r in q_rows
+                        ]
+                    last_failed[pair] = review_failed_entry
                     if item["solver_result"]:
                         last_failed[pair]["solver_result"] = item["solver_result"]
                     if picked.get("solver_trace"):

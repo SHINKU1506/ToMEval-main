@@ -105,6 +105,32 @@ def _format_siblings_for_review(sibling_questions: Optional[Sequence[Dict[str, A
     return "\n".join(lines) if lines else "(none)"
 
 
+def _dataset_audit_checklist(
+    dataset_name: str,
+    rows: Optional[Sequence[Dict[str, Any]]],
+    row: Dict[str, Any],
+) -> str:
+    """Return dataset-specific semantic audit checks appended to the base checklist."""
+    if dataset_name == "EmoBench":
+        return (
+            "\n9. **emobench_paired_and_valence**: If grouped EU subquestions are present, verify both `emotion` "
+            "and `cause` align logically without leaking the emotion label into cause options (or vice versa), "
+            "and verify that emotion distractors are plausible near-valence emotions rather than unrelated polar opposites."
+        )
+    if dataset_name == "SoMBench":
+        return (
+            "\n9. **sombench_verdict_and_grounding**: For Q3 items, verify `是`/`否` is strictly entailed (not falsely hedged as `无法确定`) "
+            "and `无法确定` genuinely has an unclosed evidence channel; for contrastive Q3 variants, verify the minimal edit cleanly flips the verdict. "
+            "For Q2 multi-select items, verify every option is independently verifiable as true/false from the story to prevent over-selection."
+        )
+    if dataset_name == "FanToM":
+        return (
+            "\n9. **fantom_participant_access**: Verify every option character name appears as a participant in the conversation "
+            "and that information-access asymmetries follow explicit join/leave turns without ungrounded inference."
+        )
+    return ""
+
+
 def build_quality_review_prompt(
     row: Dict[str, Any],
     report: Dict[str, Any],
@@ -112,8 +138,9 @@ def build_quality_review_prompt(
     gate_stats: Optional[Dict[str, Any]] = None,
     sibling_questions: Optional[Sequence[Dict[str, Any]]] = None,
     max_traces: int = 4,
+    rows: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> str:
-    """Build a strict content-quality audit prompt for one candidate question."""
+    """Build a strict content-quality audit prompt for one candidate question (or grouped pair)."""
     answer = row.get("answer") if isinstance(row.get("answer"), dict) else {}
     meta = row.get("meta") if isinstance(row.get("meta"), dict) else {}
     dimension = str((report.get("_meta") or {}).get("dimension") or report.get("dimension") or meta.get("report_dimension") or "")
@@ -121,14 +148,32 @@ def build_quality_review_prompt(
     hard_constraints = report.get("hard_constraints") or []
     trap_plan = str(row.get("_reasoning_trap_plan") or "").strip() or "(none)"
 
-    candidate_payload = {
-        "story": row.get("story", ""),
-        "question": row.get("question", ""),
-        "correct_answers": answer.get("correct_answers", []),
-        "wrong_answers": answer.get("wrong_answers", []),
-        "lang": meta.get("lang", "en"),
-        "difficulty": meta.get("difficulty", ""),
-    }
+    if rows and len(rows) > 1:
+        candidate_payload: Dict[str, Any] = {
+            "grouped_items": [
+                {
+                    "story": item.get("story", ""),
+                    "question": item.get("question", ""),
+                    "correct_answers": (item.get("answer") or {}).get("correct_answers", []),
+                    "wrong_answers": (item.get("answer") or {}).get("wrong_answers", []),
+                    "lang": (item.get("meta") or {}).get("lang", "en"),
+                    "difficulty": (item.get("meta") or {}).get("difficulty", ""),
+                    "question_subtype": (item.get("meta") or {}).get("question_subtype", ""),
+                    "variant": (item.get("meta") or {}).get("variant", ""),
+                }
+                for item in rows
+            ]
+        }
+    else:
+        candidate_payload = {
+            "story": row.get("story", ""),
+            "question": row.get("question", ""),
+            "correct_answers": answer.get("correct_answers", []),
+            "wrong_answers": answer.get("wrong_answers", []),
+            "lang": meta.get("lang", "en"),
+            "difficulty": meta.get("difficulty", ""),
+        }
+    extra_checklist = _dataset_audit_checklist(dataset_name, rows, row)
 
     return f"""You are a strict Theory-of-Mind (ToM) dataset quality auditor.
 Review the candidate {dataset_name} item below and decide whether to **accept** it into the training pool or **reject** it for targeted revision.
@@ -162,9 +207,9 @@ Note: passing the difficulty gate (e.g., 1-3/4 solve rate) does NOT mean an item
 5. **cot_shortcut_bypass**: Inspect the solver rollout traces above. Did the solver get the right answer by bypassing the planned reasoning hop (e.g., surface phrasing match, unclosed sales arithmetic, or ignoring the stale artifact) rather than reconciling the actual epistemic/desire update?
 6. **old_template_or_parable**: Does the story rely on an overused skeleton (a 4-stage physical occlusion table, a child asking "are X only for Y?" / "do X only get given out once Y?", or a front-loaded explanatory prior-event parable that hands over the emotional/causal template)?
 7. **sibling_isomorphism**: Does this candidate reuse the same domain/setting, historical anchor, and causal mechanism as an already-accepted sibling variant above?
-8. **cognitive_operation_mismatch**: Does the question fail to genuinely test `{primary_op}` or violate any non-conflicting dimension constraint?
+8. **cognitive_operation_mismatch**: Does the question fail to genuinely test `{primary_op}` or violate any non-conflicting dimension constraint?{extra_checklist}
 
-Return ONLY valid JSON matching `QualityReviewDecision` (`decision`, `defect_categories`, `issues`, `revision_guidance`, `summary`). Set `decision` to `"accept"` ONLY when all 8 checks cleanly pass."""
+Return ONLY valid JSON matching `QualityReviewDecision` (`decision`, `defect_categories`, `issues`, `revision_guidance`, `summary`). Set `decision` to `"accept"` ONLY when all checks cleanly pass."""
 
 
 def _normalize_review_decision(parsed: Any) -> Optional[Dict[str, Any]]:
@@ -235,6 +280,7 @@ class QualityReviewer:
                 gate_stats=item.get("gate_stats"),
                 sibling_questions=item.get("sibling_questions"),
                 max_traces=self.max_traces,
+                rows=item.get("rows"),
             )
             for item in items
         ]

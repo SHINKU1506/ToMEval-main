@@ -2277,3 +2277,189 @@ def test_stage3_validator_supports_hard_sombench_emobench_and_fantom():
     assert len(crows) == 2
     assert len({r["meta"]["counterfactual_group_id"] for r in crows}) == 1
     assert [r["answer"]["correct_answers"][0] for r in crows] == ["是", "否"]
+
+
+def test_emobench_grouped_end_to_end_gate_reviewer_re_gate_and_lsh(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    import feedback.stage3_synthesis as stage3
+    from feedback.stage4_lsh_filter import deduplicate_internal, filter_candidates
+    from tasks.EmoBench.prompt import prepare_samples
+
+    gen_calls = 0
+
+    class FakeClient:
+        def batch_generate_structure(self, prompts, schema, mode="auto", desc=""):
+            nonlocal gen_calls
+            gen_calls += 1
+            item = EmoBenchGroupedQuestionFlat(
+                reasoning_trap_plan="Conflicting social expectations.",
+                story_full=f"Miriam stayed late to finish the report, only for her manager to credit Jonah in public (v{gen_calls}).",
+                emotion_question="How does Miriam feel?",
+                emotion_correct_answer="Resentful",
+                emotion_wrong_answers=["Angry", "Sad", "Ashamed", "Anxious", "Guilty"],
+                cause_question="Why does Miriam feel that way?",
+                cause_correct_answer="Her manager credited Jonah for her late-night work.",
+                cause_wrong_answers=[
+                    "Her manager assigned her to another routine sprint.",
+                    "Jonah thanked everyone else at the morning briefing.",
+                    "The whole quarterly report was postponed to Friday.",
+                ],
+                meta_id="synthetic_0001",
+                meta_coarse_category="complex_emotions",
+                meta_finegrained_category="resentment",
+                meta_dimension="emotion_recognition",
+                meta_language="en",
+            )
+            return [SimpleNamespace(content=SimpleNamespace(questions=[item])) for _ in prompts]
+
+    class FakeGroupedDifficultyGate:
+        model_name = "ckpt-22"
+        k = 4
+
+        def __init__(self):
+            self.eval_calls = 0
+
+        def evaluate(self, rows, dataset_name):
+            self.eval_calls += 1
+            # Mimic real EmoBench prepare_samples merging paired_group_id -> sample_id
+            samples = prepare_samples([row_to_sample(r) for r in rows])
+            return {
+                s["sample_id"]: {
+                    "correct": 2,
+                    "total": 4,
+                    "solve_rate": 0.5,
+                    "selected_option_counts": {"A": 2, "B": 2},
+                    "solver_trace": {
+                        "trace_mode": "anchor",
+                        "is_correct": True,
+                        "selected_letters": ["A"],
+                        "selected_option_text": "Resentful",
+                        "reasoning_tail": "trace",
+                        "content": r"\boxed{A}\n\boxed{B}",
+                    },
+                    "rollout_traces": [],
+                }
+                for s in samples
+            }
+
+        def passes(self, stats):
+            return stats is not None and 0.125 <= stats["solve_rate"] <= 0.75
+
+    reviewed_payloads = []
+
+    class FakeGroupedReviewer:
+        model_name = "opus-reviewer"
+
+        def __init__(self):
+            self.calls = 0
+
+        def review_batch(self, items, dataset_name):
+            self.calls += 1
+            reviewed_payloads.append(items)
+            if self.calls == 1:
+                return [{
+                    "decision": "reject",
+                    "defect_categories": ["competing_interpretation"],
+                    "issues": ["Cause option slightly overlaps."],
+                    "revision_guidance": "Tighten cause wording.",
+                    "summary": "Needs revision.",
+                } for _ in items]
+            return [{
+                "decision": "accept",
+                "defect_categories": [],
+                "issues": [],
+                "revision_guidance": "",
+                "summary": "Accepted.",
+            } for _ in items]
+
+    monkeypatch.setattr(stage3.runner, "create_llm_client", lambda cfg: FakeClient())
+    gate = FakeGroupedDifficultyGate()
+    reviewer = FakeGroupedReviewer()
+    gate_log = tmp_path / "gate.jsonl"
+
+    rows, stats = stage3.synthesize_from_reports(
+        reports=[{
+            "dimension": "EU__complex_emotions__resentment",
+            "primary_cognitive_operation": "emotion_attribution",
+            "_meta": {"dimension": "EU__complex_emotions__resentment", "lang": "en"},
+        }],
+        dataset_name="EmoBench",
+        synthesis_llm_config={"model_name": "claude-opus-5-5"},
+        samples_per_report=1,
+        max_retries=3,
+        target_difficulty="hard",
+        difficulty_gate=gate,
+        gate_log_file=gate_log,
+        quality_reviewer=reviewer,
+    )
+
+    assert stats["succeeded"] == 2  # emotion + cause rows
+    assert len({r["meta"]["paired_group_id"] for r in rows}) == 1
+    assert rows[0]["meta"]["paired_group_id"] == "synthetic_emobench_000_0"
+    # Reviewer saw both emotion and cause rows
+    assert len(reviewed_payloads[0][0]["rows"]) == 2
+    # Revised candidate went back through DifficultyGate after QualityReviewer rejection
+    assert gate.eval_calls == 2
+    entries = [json.loads(line) for line in gate_log.read_text(encoding="utf-8").splitlines()]
+    assert len(entries) == 2
+    assert entries[0]["re_gated_after_review"] is False
+    assert entries[1]["re_gated_after_review"] is True
+    assert entries[1]["passed"] is True
+
+    # Stage 4 LSH tests: use real datasketch if available, else a deterministic exact-Jaccard shim
+    try:
+        from datasketch import MinHashLSH  # type: ignore
+    except ImportError:
+        import sys
+        import types
+
+        class _FakeMinHash:
+            def __init__(self, num_perm: int = 128):
+                self.tokens = set()
+
+            def update(self, b: bytes):
+                self.tokens.add(b)
+
+            def jaccard(self, other: "_FakeMinHash") -> float:
+                union = len(self.tokens | other.tokens)
+                return len(self.tokens & other.tokens) / union if union else 0.0
+
+        class MinHashLSH:  # type: ignore
+            def __init__(self, threshold: float = 0.6, num_perm: int = 128):
+                self.threshold = threshold
+                self.items = {}
+
+            def insert(self, key, mh):
+                self.items[key] = mh
+
+            def query(self, mh):
+                return [k for k, v in self.items.items() if mh.jaccard(v) >= self.threshold]
+
+        fake_ds = types.ModuleType("datasketch")
+        fake_ds.MinHash = _FakeMinHash
+        fake_ds.MinHashLSH = MinHashLSH
+        monkeypatch.setitem(sys.modules, "datasketch", fake_ds)
+
+    # Stage 4 internal dedup preserves the same-story EU pair
+    unique, dups = deduplicate_internal(rows, threshold=0.85)
+    assert len(unique) == 2 and len(dups) == 0
+
+    # Stage 4 internal dedup drops duplicate group atomically when an identical second group is appended
+    dup_group = [
+        {**rows[0], "meta": {**rows[0]["meta"], "id": "dup_e", "paired_group_id": "synthetic_emobench_001_0"}},
+        {**rows[1], "meta": {**rows[1]["meta"], "id": "dup_c", "paired_group_id": "synthetic_emobench_001_0"}},
+    ]
+    unique2, dups2 = deduplicate_internal(rows + dup_group, threshold=0.85)
+    assert len(unique2) == 2 and len(dups2) == 2
+
+    # Stage 4 test leakage drops entire group if one member leaks
+    from feedback.stage4_lsh_filter import _build_text, _char_ngrams, _make_minhash
+
+    lsh = MinHashLSH(threshold=0.6, num_perm=128)
+    leaked_text = _build_text(rows[0])
+    lsh.insert("EmoBench::test_0", _make_minhash(leaked_text))
+    grams_map = {"EmoBench::test_0": frozenset(_char_ngrams(leaked_text))}
+    passed, dropped = filter_candidates(rows, lsh, grams_map, threshold=0.6)
+    assert len(passed) == 0
+    assert len(dropped) == 2
+    assert "group_member_leaked" in dropped[1]["_drop_reason"]
