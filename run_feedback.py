@@ -158,6 +158,9 @@ def run_pipeline(config_path: str):
                     models=models,
                     max_bad_cases=max_bad_cases,
                     output_dir=str(output_path / "_intermediate" / "bad_cases"),
+                    exclude_qtypes=ds_info.get("exclude_qtypes"),
+                    exclude_qtype_variants=ds_info.get("exclude_qtype_variants"),
+                    clean_known_seed_defects=bool(ds_info.get("clean_known_seed_defects", False)),
                 )
                 bc_file = out_dir / "bad_cases.jsonl"
                 with open(bc_file, encoding="utf-8") as f:
@@ -202,6 +205,7 @@ def run_pipeline(config_path: str):
                     batch_size=diagnosis_batch_size,
                     hard_dimension_error_rate=hard_dimension_error_rate,
                     hard_dimension_weight=hard_dimension_weight,
+                    sombench_qtype_shares=ds_info.get("qtype_shares"),
                 )
                 report_file = out_dir / "dimension_reports.jsonl"
                 with open(report_file, encoding="utf-8") as f:

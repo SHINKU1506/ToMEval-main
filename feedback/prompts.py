@@ -457,6 +457,7 @@ A language model failed on the following {K} questions from the **{dimension}** 
 8. NEVER require or reward a confirming reaction: no constraint, trigger, distractor, or pattern may rely on another agent's subsequent response, reply, action, or nod that confirms or disambiguates the answer. New questions stop at the queried moment, so the answer must be inferable from evidence available BEFORE it
 9. NEVER prescribe explicit narrator belief/mental-state verbs ("assumed", "mistook", "thought", "误以为", "不知情"), gaze/smile cues, forced "cannot tell / pick at random" meta-options, bundled dual-claim questions, or narrow constant arithmetic rules (e.g. "almost none = 1 or 2-3") in hard_constraints or required_distractor_logic
 10. Generalize across the failed cases rather than over-fitting a single item's surface quirk; specify multi-agent timing, physical access, and perspective-conflict constraints that challenge CoT reasoning while keeping one unambiguous answer
+11. For involuntary-error or misstatement items, NEVER prescribe making a prior forgetting/memory-failure action the correct answer while making the resulting false-belief state a distractor (they lie on the same causal chain and both remain true)
 
 cognitive_operation options (choose the most specific match):
   belief_state_update    — failed to update an agent's belief after an unwitnessed event

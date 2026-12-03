@@ -134,12 +134,49 @@ def _load_judge_results(metrics_file: Path) -> Dict[Tuple[str, int], bool]:
     return results
 
 
+def _should_exclude_sample(
+    meta: Any,
+    dataset_name: str,
+    exclude_qtypes: Optional[Set[str]] = None,
+    exclude_qtype_variants: Optional[Dict[str, Set[str]]] = None,
+    clean_known_seed_defects: bool = False,
+) -> bool:
+    """Return True if a prediction record should be excluded from Stage 1 bad-case loading."""
+    if isinstance(meta, str):
+        try:
+            meta = json.loads(meta)
+        except Exception:
+            meta = {}
+    if not isinstance(meta, dict):
+        meta = {}
+
+    if dataset_name == "SoMBench":
+        qtype = str(meta.get("qtype") or "").strip()
+        variant = str(meta.get("variant") or "").strip()
+        if exclude_qtypes and qtype in exclude_qtypes:
+            return True
+        if exclude_qtype_variants and qtype in exclude_qtype_variants and variant in exclude_qtype_variants[qtype]:
+            return True
+
+    if clean_known_seed_defects and dataset_name == "ToMBench":
+        filename = str(meta.get("filename") or "")
+        ability = str(meta.get("ability") or meta.get("Ability") or "")
+        # Audit 2026-11-17: 57 Unexpected-Outcome-Test rows are mislabeled as Sequence false beliefs.
+        if "Unexpected-Outcome-Test" in filename and "Sequence false beliefs" in ability:
+            return True
+
+    return False
+
+
 def load_bad_cases_from_predictions(
     dataset_name: str,
     predictions_root: str,
     models: List[Dict[str, Any]],
     max_bad_cases: int = 0,
     output_dir: str = "data_output/bad_cases",
+    exclude_qtypes: Optional[List[str]] = None,
+    exclude_qtype_variants: Optional[Dict[str, List[str]]] = None,
+    clean_known_seed_defects: bool = False,
 ) -> Path:
     """
     读取多个模型的 prediction.jsonl，取 bad case 并集，写入 bad_cases.jsonl。
@@ -222,6 +259,12 @@ def load_bad_cases_from_predictions(
             meta=rec.get("meta") or {},
         )
 
+    excluded_qtypes_set = {str(q).strip() for q in (exclude_qtypes or []) if str(q).strip()}
+    excluded_variants_map = {
+        str(qt).strip(): {str(v).strip() for v in (variants or []) if str(v).strip()}
+        for qt, variants in (exclude_qtype_variants or {}).items()
+    }
+
     for sample_idx in sorted(sample_records.keys()):
         model_data = sample_records[sample_idx]
 
@@ -232,6 +275,14 @@ def load_bad_cases_from_predictions(
         correct_letters = ref_rec.get("correct_letters", [])
         ref_prompt_type = str(ref_rec.get("prompt_type", "mcq_single"))
         ref_meta = ref_rec.get("meta", {}) or {}
+        if _should_exclude_sample(
+            ref_meta,
+            dataset_name,
+            exclude_qtypes=excluded_qtypes_set,
+            exclude_qtype_variants=excluded_variants_map,
+            clean_known_seed_defects=clean_known_seed_defects,
+        ):
+            continue
         if ref_prompt_type == "mcq_grouped":
             gold = [
                 list((sub or {}).get("correct_letters", []))
@@ -372,6 +423,14 @@ def load_bad_cases_from_predictions(
                 meta = json.loads(meta)
             except Exception:
                 meta = {}
+        if _should_exclude_sample(
+            meta,
+            dataset_name,
+            exclude_qtypes=excluded_qtypes_set,
+            exclude_qtype_variants=excluded_variants_map,
+            clean_known_seed_defects=clean_known_seed_defects,
+        ):
+            continue
         dim = get_dimension_key(meta, dataset_name)
         dim_total[dim] = dim_total.get(dim, 0) + 1
         correct_letters = ref_rec.get("correct_letters", [])
@@ -430,6 +489,9 @@ def load_bad_cases_all_datasets(
                 models=models,
                 max_bad_cases=max_bad_cases,
                 output_dir=output_dir,
+                exclude_qtypes=dataset_info.get("exclude_qtypes"),
+                exclude_qtype_variants=dataset_info.get("exclude_qtype_variants"),
+                clean_known_seed_defects=bool(dataset_info.get("clean_known_seed_defects", False)),
             )
             results[dataset_name] = out_dir
         except Exception as e:
@@ -482,8 +544,47 @@ def get_dimension_key(meta: Any, dataset_name: str) -> str:
     elif dataset_name == "EmoBench":
         subset = str(meta.get("subset", "")).strip()
         mode = "EU" if subset == "emotional_understanding" else "EA" if subset == "emotional_application" else "OTHER"
-        dim = meta.get("dimension", meta.get("Dimension", ["unknown"]))
-        dim_value = str(dim[0]) if isinstance(dim, list) and dim else str(dim)
+        raw_dim = meta.get("dimension", meta.get("Dimension", []))
+        if isinstance(raw_dim, list):
+            dim_list = [str(x).strip() for x in raw_dim if str(x).strip()]
+        else:
+            val = str(raw_dim or "").strip()
+            dim_list = [val] if val else []
+
+        if mode == "EU":
+            coarse = str(meta.get("coarse_category") or "").strip()
+            fine = str(meta.get("finegrained_category") or "").strip()
+            if not coarse and not fine:
+                filtered = [
+                    d for d in dim_list
+                    if d not in {"emotional_understanding", "emotion_recognition", "emotion_cause"}
+                ]
+                if len(filtered) >= 2:
+                    coarse, fine = filtered[0], filtered[1]
+                elif len(filtered) == 1:
+                    coarse = filtered[0]
+            if coarse and fine:
+                return f"EU__{coarse}__{fine}{suffix}"
+            if coarse or fine:
+                return f"EU__{coarse or fine}{suffix}"
+            dim_value = dim_list[0] if dim_list else "unknown"
+            return f"EU__{dim_value}{suffix}"
+
+        if mode == "EA":
+            subtype = str(meta.get("question_subtype") or "").strip()
+            relation = ""
+            if len(dim_list) >= 2 and dim_list[0] == "emotional_application":
+                relation = dim_list[1]
+                if not subtype and len(dim_list) >= 3:
+                    subtype = dim_list[2]
+            if relation and subtype:
+                return f"EA__{relation}__{subtype}{suffix}"
+            if relation or subtype:
+                return f"EA__{relation or subtype}{suffix}"
+            dim_value = dim_list[0] if dim_list else "unknown"
+            return f"EA__{dim_value}{suffix}"
+
+        dim_value = dim_list[0] if dim_list else "unknown"
         return f"{mode}__{dim_value}{suffix}"
 
     elif dataset_name == "SocialIQA":

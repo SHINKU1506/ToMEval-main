@@ -307,11 +307,16 @@ def allocate_sombench_reports_by_qtype(
         qtype = parts[1] if len(parts) >= 2 and parts[1] in {"Q1", "Q2", "Q3", "Q4"} else "unknown"
         by_qtype.setdefault(qtype, {})[key] = count
 
+    shares = qtype_shares if qtype_shares is not None else {"Q1": 0.3, "Q2": 0.3, "Q3": 0.3, "Q4": 0.1}
+    if qtype_shares is not None:
+        by_qtype = {q: dims for q, dims in by_qtype.items() if float(shares.get(q, 0.0)) > 0.0}
+    if not by_qtype:
+        return {}
+
     qtypes = sorted(by_qtype)
     if len(qtypes) > total_reports:
         qtypes = sorted(qtypes, key=lambda q: -sum(by_qtype[q].values()))[:total_reports]
 
-    shares = qtype_shares or {"Q1": 0.3, "Q2": 0.3, "Q3": 0.3, "Q4": 0.1}
     active_shares = {q: float(shares.get(q, 0.0)) for q in qtypes}
     total_share = sum(active_shares.values()) or float(len(qtypes))
     raw_quota = {q: total_reports * active_shares.get(q, 1.0) / total_share for q in qtypes}
@@ -411,6 +416,7 @@ def run_stage2_dimension_diagnosis(
     batch_size: int = 10,
     hard_dimension_error_rate: float = 0.55,
     hard_dimension_weight: float = 0.85,
+    sombench_qtype_shares: Optional[Dict[str, float]] = None,
 ) -> Path:
     """读取 bad_cases.jsonl，按维度错误率分配报告，每个报告输入 bad_cases_per_report 条 bad case
 
@@ -499,7 +505,9 @@ def run_stage2_dimension_diagnosis(
 
     # 按维度错误率（或 fallback 到 bad case 数量比例）分配报告配额
     if dataset_name == "SoMBench":
-        allocations = allocate_sombench_reports_by_qtype(dim_counts, total_reports, dim_totals=dim_totals)
+        allocations = allocate_sombench_reports_by_qtype(
+            dim_counts, total_reports, dim_totals=dim_totals, qtype_shares=sombench_qtype_shares
+        )
     else:
         allocations = allocate_reports_by_dimension(dim_counts, total_reports, dim_totals=dim_totals)
     logger.info(f"    📊 报告分配: 总计 {sum(allocations.values())} 份")

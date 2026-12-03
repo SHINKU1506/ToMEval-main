@@ -2053,3 +2053,138 @@ def test_build_quality_reviewer_from_config():
     assert reviewer.model_name == "claude-opus-5-5"
     assert reviewer.fail_open is True
     assert reviewer.max_traces == 2
+
+
+def test_emobench_dimension_key_preserves_finegrained_eu_and_ea_buckets():
+    eu_en = get_dimension_key(
+        {
+            "subset": "emotional_understanding",
+            "language": "en",
+            "coarse_category": "complex_emotions",
+            "finegrained_category": "emotion_transition",
+            "dimension": ["emotional_understanding", "emotion_recognition", "complex_emotions", "emotion_transition"],
+        },
+        "EmoBench",
+    )
+    eu_zh = get_dimension_key(
+        {
+            "subset": "emotional_understanding",
+            "language": "zh",
+            "coarse_category": "",
+            "finegrained_category": "",
+            "dimension": ["emotional_understanding", "emotion_recognition", "personal_beliefs_and_experiences", "persona"],
+        },
+        "EmoBench",
+    )
+    ea_en = get_dimension_key(
+        {
+            "subset": "emotional_application",
+            "language": "en",
+            "question_subtype": "Response",
+            "dimension": ["emotional_application", "Personal-Others", "Response"],
+        },
+        "EmoBench",
+    )
+    ea_zh = get_dimension_key(
+        {
+            "subset": "emotional_application",
+            "language": "zh",
+            "question_subtype": "",
+            "dimension": ["emotional_application", "Social-Self", "Action"],
+        },
+        "EmoBench",
+    )
+
+    assert eu_en == "EU__complex_emotions__emotion_transition"
+    assert eu_zh == "EU__personal_beliefs_and_experiences__persona__zh"
+    assert ea_en == "EA__Personal-Others__Response"
+    assert ea_zh == "EA__Social-Self__Action__zh"
+
+
+def test_sombench_report_allocation_excludes_zero_share_qtypes():
+    dim_counts = {
+        "1.1.1__Q1__zh": 5,
+        "1.1.2__Q2__zh": 20,
+        "1.1.3__Q3__zh": 30,
+        "1.1.4__Q4__zh": 50,
+    }
+    allocations = allocate_sombench_reports_by_qtype(
+        dim_counts,
+        total_reports=40,
+        qtype_shares={"Q1": 0.15, "Q2": 0.35, "Q3": 0.50, "Q4": 0.0},
+    )
+    assert sum(allocations.values()) == 40
+    assert "1.1.4__Q4__zh" not in allocations
+    assert allocations["1.1.3__Q3__zh"] > allocations["1.1.2__Q2__zh"] > allocations["1.1.1__Q1__zh"]
+
+
+def test_stage1_excludes_q4_q1_base_and_mislabeled_tombench_seeds(tmp_path):
+    from feedback.stage1_load_predictions import load_bad_cases_from_predictions
+
+    som_dir = tmp_path / "results" / "SoMBench" / "m1" / "exp_1"
+    som_dir.mkdir(parents=True)
+    som_rows = [
+        {
+            "sample_index": 0, "sample_id": "s0", "repeat": 0, "prompt_type": "mcq_single",
+            "story": "s", "question": "q", "correct_answers": ["A"], "wrong_answers": ["B"],
+            "correct_letters": ["A"], "raw_prediction": "\\boxed{B}",
+            "meta": {"dim": "1.1.1", "qtype": "Q1", "variant": "base", "lang": "zh"},
+        },
+        {
+            "sample_index": 1, "sample_id": "s1", "repeat": 0, "prompt_type": "mcq_single",
+            "story": "s", "question": "q", "correct_answers": ["A"], "wrong_answers": ["B"],
+            "correct_letters": ["A"], "raw_prediction": "\\boxed{B}",
+            "meta": {"dim": "1.1.1", "qtype": "Q1", "variant": "varA", "lang": "zh"},
+        },
+        {
+            "sample_index": 2, "sample_id": "s2", "repeat": 0, "prompt_type": "open",
+            "story": "s", "question": "q", "correct_answers": ["ref"], "wrong_answers": [],
+            "correct_letters": [], "raw_prediction": "wrong",
+            "meta": {"dim": "1.1.1", "qtype": "Q4", "variant": "base", "lang": "zh", "q4_reference": ["ref"]},
+        },
+    ]
+    (som_dir / "prediction.jsonl").write_text(
+        "\n".join(json.dumps(r, ensure_ascii=False) for r in som_rows) + "\n", encoding="utf-8"
+    )
+
+    out_som = load_bad_cases_from_predictions(
+        dataset_name="SoMBench",
+        predictions_root=str(tmp_path / "results"),
+        models=[{"name": "m1", "exp": "1"}],
+        output_dir=str(tmp_path / "bad_cases"),
+        exclude_qtypes=["Q4"],
+        exclude_qtype_variants={"Q1": ["base"]},
+    )
+    loaded_som = [json.loads(line) for line in (out_som / "bad_cases.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [c["sample_idx"] for c in loaded_som] == [1]
+    som_stats = json.loads((out_som / "dim_stats.json").read_text(encoding="utf-8"))
+    assert list(som_stats.keys()) == ["1.1.1__Q1__zh"]
+
+    tom_dir = tmp_path / "results" / "ToMBench" / "m1" / "exp_1"
+    tom_dir.mkdir(parents=True)
+    tom_rows = [
+        {
+            "sample_index": 0, "sample_id": "t0", "repeat": 0, "prompt_type": "mcq_single",
+            "story": "s", "question": "q", "correct_answers": ["A"], "wrong_answers": ["B"],
+            "correct_letters": ["A"], "raw_prediction": "\\boxed{B}",
+            "meta": {"ability": "Sequence false beliefs", "filename": "Unexpected-Outcome-Test.jsonl", "lang": "en"},
+        },
+        {
+            "sample_index": 1, "sample_id": "t1", "repeat": 0, "prompt_type": "mcq_single",
+            "story": "s", "question": "q", "correct_answers": ["A"], "wrong_answers": ["B"],
+            "correct_letters": ["A"], "raw_prediction": "\\boxed{B}",
+            "meta": {"ability": "Faux pas", "filename": "Faux-pas-Recognition-Test.jsonl", "lang": "en"},
+        },
+    ]
+    (tom_dir / "prediction.jsonl").write_text(
+        "\n".join(json.dumps(r, ensure_ascii=False) for r in tom_rows) + "\n", encoding="utf-8"
+    )
+    out_tom = load_bad_cases_from_predictions(
+        dataset_name="ToMBench",
+        predictions_root=str(tmp_path / "results"),
+        models=[{"name": "m1", "exp": "1"}],
+        output_dir=str(tmp_path / "bad_cases"),
+        clean_known_seed_defects=True,
+    )
+    loaded_tom = [json.loads(line) for line in (out_tom / "bad_cases.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [c["sample_idx"] for c in loaded_tom] == [1]
