@@ -121,7 +121,14 @@ def _format_trace_entry(
     options = dict(record.get("options") or {})
     extracted = result.get("extracted")
     letters = [extracted] if isinstance(extracted, str) else list(extracted or [])
-    selected_texts = [str(options.get(str(letter), letter)) for letter in letters]
+    sub_questions = (record.get("meta") or {}).get("sub_questions") or []
+    if not options and sub_questions and len(letters) == len(sub_questions):
+        selected_texts = [
+            str(((sub.get("options") or {}).get(str(letter), letter)))
+            for sub, letter in zip(sub_questions, letters)
+        ]
+    else:
+        selected_texts = [str(options.get(str(letter), letter)) for letter in letters]
     selected_option_text = " | ".join(text for text in selected_texts if text)
     pred = record.get("pred") or {}
     reasoning = str(pred.get("reasoning") or "").strip()

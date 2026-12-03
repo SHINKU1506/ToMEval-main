@@ -2483,3 +2483,79 @@ def test_review_defect_category_accepts_dataset_specific_tags():
         assert decision.defect_categories == [tag]
         prompt = build_quality_review_prompt({"question": "Q", "story": "S"}, {}, dataset)
         assert tag in prompt
+
+
+def test_emobench_standalone_ea_clears_hallucinated_paired_group_id(monkeypatch):
+    from types import SimpleNamespace
+    from feedback.difficulty_gate import _format_trace_entry
+    from feedback.stage3_synthesis import EmoBenchQuestionFlat, EmoBenchSynthesisOutput, synthesize_from_reports
+    from tasks.EmoBench.prompt import prepare_samples
+
+    def _make_ea(idx: int) -> EmoBenchQuestionFlat:
+        return EmoBenchQuestionFlat(
+            reasoning_trap_plan=f"Plan {idx}",
+            story_full=(
+                f"Story {idx}: Maya had promised Lucas to coordinate the community workshop tonight, "
+                "but an urgent family clinic call arrived ten minutes before opening while Lucas was already downstairs."
+            ),
+            question=f"What should Maya do in scenario {idx}?",
+            correct_answer="Talk to Lucas directly to rearrange coverage",
+            wrong_answer_1="Ignore the issue and leave Lucas waiting",
+            wrong_answer_2="Cancel the workshop without telling Maya or Lucas",
+            wrong_answer_3="Delegate hosting to a stranger without briefing",
+            meta_id=f"item_{idx}",
+            meta_question_subtype="Action",
+            meta_coarse_category="Social-Self",
+            meta_finegrained_category="pressure",
+            meta_dimension="Action",
+            meta_subset="emotional_application",
+            meta_language="en",
+            meta_paired_group_id="synthetic_0001",
+        )
+
+    outputs = [EmoBenchSynthesisOutput(questions=[_make_ea(0)]), EmoBenchSynthesisOutput(questions=[_make_ea(1)])]
+
+    class _FakeClient:
+        def batch_generate_structure(self, prompts, schema, mode="create", desc=""):
+            return [SimpleNamespace(content=out) for out in outputs[: len(prompts)]]
+
+    monkeypatch.setattr("feedback.stage3_synthesis.runner.create_llm_client", lambda cfg: _FakeClient())
+
+    reports = [
+        {"_meta": {"dimension": "EA__Social-Self__Action", "lang": "en"}, "dimension": "EA__Social-Self__Action"},
+        {"_meta": {"dimension": "EA__Personal-Self__Action__zh", "lang": "zh"}, "dimension": "EA__Personal-Self__Action__zh"},
+    ]
+    rows, _stats = synthesize_from_reports(
+        reports=reports,
+        dataset_name="EmoBench",
+        synthesis_llm_config={"model_name": "fake", "api_key": "fake"},
+        samples_per_report=1,
+        max_retries=1,
+    )
+    assert len(rows) == 2
+    assert all((r.get("meta") or {}).get("paired_group_id") == "" for r in rows)
+    assert rows[1]["meta"]["lang"] == "zh"
+    assert rows[1]["meta"]["language"] == "zh"
+
+    prepared = prepare_samples([
+        {"sample_id": r["meta"]["id"], "story": r["story"], "question": r["question"], "answer": r["answer"], "meta": r["meta"]}
+        for r in rows
+    ])
+    assert len(prepared) == 2
+    assert all((s.get("meta") or {}).get("prompt_type_override") != "mcq_grouped" for s in prepared)
+
+    grouped_entry = _format_trace_entry(
+        record={
+            "prompt_type": "mcq_grouped",
+            "options": None,
+            "meta": {
+                "sub_questions": [
+                    {"options": {"A": "sadness", "B": "joy"}},
+                    {"options": {"A": "lost gift", "B": "won prize"}},
+                ]
+            },
+            "pred": {"content": "\\boxed{A}\\boxed{B}", "reasoning": ""},
+        },
+        result={"is_correct": True, "extracted": ["A", "B"]},
+    )
+    assert grouped_entry["selected_option_text"] == "sadness | won prize"

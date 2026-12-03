@@ -554,7 +554,7 @@ class EmoBenchQuestionFlat(BaseModel):
     meta_subset: str = Field(default="emotional_understanding", description="EmoBench subset: emotional_understanding or emotional_application")
     meta_language: str = Field(default="en", description="Language code: en or zh")
     meta_choice_texts: List[str] = Field(default_factory=list, description="All answer choices, including the correct choice")
-    meta_paired_group_id: str = Field(default="", description="Shared EU pair identifier; empty for standalone EA questions")
+    meta_paired_group_id: str = Field(default="", description="Shared EU pair identifier; always empty for standalone EA questions")
 
     def to_storage_dict(self, synthesis_diagnosis=None) -> dict:
         wrong_answers = [self.wrong_answer_1, self.wrong_answer_2]
@@ -581,7 +581,7 @@ class EmoBenchQuestionFlat(BaseModel):
                 "finegrained_category": self.meta_finegrained_category,
                 "dimension": [self.meta_dimension],
                 "choice_texts": choice_texts,
-                "paired_group_id": self.meta_paired_group_id or self.meta_id,
+                "paired_group_id": "" if self.meta_subset == "emotional_application" else (self.meta_paired_group_id or ""),
             },
         }
 
@@ -1258,14 +1258,22 @@ def synthesize_from_reports(
                         if isinstance(meta, dict):
                             subtype = str(meta.get("question_subtype") or row_idx)
                             meta["id"] = f"synthetic_{dataset_name.lower()}_{r_idx:03d}_{s_idx}_{subtype}"
-                            if dataset_name == "EmoBench" and len(q_rows) > 1:
-                                meta["paired_group_id"] = f"synthetic_emobench_{r_idx:03d}_{s_idx}"
-                            if dataset_name == "SoMBench" and len(q_rows) > 1:
-                                group_id = f"synthetic_sombench_{r_idx:03d}_{s_idx}"
-                                meta["counterfactual_group_id"] = group_id
-                                meta["id"] = f"{group_id}_{row_idx}"
+                            if dataset_name == "EmoBench":
+                                if len(q_rows) > 1:
+                                    meta["paired_group_id"] = f"synthetic_emobench_{r_idx:03d}_{s_idx}"
+                                else:
+                                    meta["paired_group_id"] = ""
+                            if dataset_name == "SoMBench":
+                                if len(q_rows) > 1:
+                                    group_id = f"synthetic_sombench_{r_idx:03d}_{s_idx}"
+                                    meta["counterfactual_group_id"] = group_id
+                                    meta["id"] = f"{group_id}_{row_idx}"
+                                else:
+                                    meta.pop("counterfactual_group_id", None)
                             meta.setdefault("history", [])
                             meta["lang"] = str((reports[r_idx].get("_meta") or {}).get("lang") or "en")
+                            if "language" in meta:
+                                meta["language"] = meta["lang"]
                             meta["difficulty"] = pair_difficulty
                             if report_dim:
                                 meta["report_dimension"] = report_dim
