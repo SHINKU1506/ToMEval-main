@@ -163,9 +163,15 @@ SYNTHESIS_FORMAT_REGISTRY: Dict[str, Dict[str, Any]] = {
         "n_wrong": "grouped",
         "answer_key": "Correct_Answer",
         "schema": "EmoBenchGrouped",
-        "description": "EmoBench emotional_understanding EU pair: generate one emotion subquestion and one cause subquestion over the same story. Each subquestion has its own correct answer and distractors.",
-        "complexity_hint": "Generate two linked questions. The cause answer must explain the emotion selected by the emotion subquestion. Keep the two option sets separate and plausible.",
+        "description": "EmoBench emotional_understanding EU pair: generate one 6-choice emotion subquestion (1 correct + 5 near-valence distractors) and one 4-choice cause subquestion (1 correct + 3 distractors) over the same story.",
+        "complexity_hint": (
+            "Generate two linked questions over one rich emotional scenario (50-200 words, 1-3 agents). "
+            "The emotion subquestion MUST have 6 distinct options (1 correct + 5 plausible near-valence emotion labels such as guilt/shame/regret/embarrassment/disappointment) "
+            "so the model cannot guess by coarse valence alone. The cause subquestion MUST have 4 distinct options (1 correct + 3 distractors) "
+            "explaining the selected emotion without leaking the emotion label into the cause choices or vice versa."
+        ),
         "json_skeleton": {"questions": [{
+            "reasoning_trap_plan": "<brief plan: emotional trigger, appraisal conflict, and why near-valence emotion distractors stay plausible>",
             "story_full": "<story>",
             "emotion_question": "<emotion question>",
             "emotion_correct_answer": "<emotion>",
@@ -193,30 +199,35 @@ SYNTHESIS_FORMAT_REGISTRY: Dict[str, Dict[str, Any]] = {
             "Belief QA in multi-party conversation context. Story is dict with full_story and summary. "
             "question_type must be one of: beliefQAs, factQA, answerabilityQAs_binary, infoAccessibilityQAs_binary, "
             "answerabilityQA_list, infoAccessibilityQA_list. "
+            "For answerability* types, provide fact_question; for infoAccessibility* types, provide BOTH fact_question and fact_answer. "
             "Answer structure depends on question_type:\n"
             "  - binary types (beliefQAs, factQA, answerabilityQAs_binary, infoAccessibilityQAs_binary): "
             "1 Correct_Answer + 1 Wrong_Answer.\n"
             "  - list types (answerabilityQA_list, infoAccessibilityQA_list): "
-            "2-4 correct character names + 2-4 wrong character names (characters NOT in the story)."
+            "1-4 correct_names (participants IN the conversation who know/can answer) + "
+            "1-4 wrong_names (other participants IN the conversation who did NOT hear/witness the target info)."
         ),
         "complexity_hint": (
-            "Story: multi-party conversation (3-6 participants), 200-600 words. "
-            "Some participants join or leave mid-conversation, creating partial information access. "
+            "Story: multi-party conversation (4-6 participants), 250-450 words (concise enough to stay under 1024 prompt tokens). "
+            "Some participants join or leave mid-conversation, creating asymmetric information access. "
             "Question types:\n"
             "  - beliefQAs: what does character X believe about topic Y (binary answer)\n"
             "  - factQA: factual recall about conversation content (binary answer)\n"
-            "  - answerabilityQAs_binary: can character X answer a specific question? (yes/no)\n"
-            "  - infoAccessibilityQAs_binary: did character X hear/know a specific piece of info? (yes/no)\n"
-            "  - answerabilityQA_list: list ALL characters who can answer a question (multiple names)\n"
-            "  - infoAccessibilityQA_list: list ALL characters who know a piece of info (multiple names)\n"
-            "Style: realistic dialogue with clear speaker turns. "
-            "The key challenge: participants differ in what parts of the conversation they witnessed."
+            "  - answerabilityQAs_binary: can character X answer fact_question? (yes/no)\n"
+            "  - infoAccessibilityQAs_binary: did character X hear/know fact_question + fact_answer? (yes/no)\n"
+            "  - answerabilityQA_list: list ALL participants IN the story who can answer fact_question (multiple names)\n"
+            "  - infoAccessibilityQA_list: list ALL participants IN the story who know fact_question + fact_answer (multiple names)\n"
+            "Style: realistic dialogue with clear speaker turns and join/leave markers. "
+            "CRITICAL for list types: EVERY name in both correct_names and wrong_names MUST be an active participant appearing in the conversation."
         ),
         "json_skeleton": {
             "questions": [
                 {
-                    "story_full": "<full conversation story>",
+                    "reasoning_trap_plan": "<brief plan: who joins/leaves at which turn and who misses the target fact>",
+                    "story_full": "<full conversation story, 250-450 words>",
                     "story_summary": "<brief summary>",
+                    "fact_question": "<specific target fact question>",
+                    "fact_answer": "<target fact answer (required for infoAccessibility*)>",
                     "question": "<binary question, e.g. 'Does X know this info?'>",
                     "correct_answer": "<'yes' or 'no'>",
                     "wrong_answer": "<opposite: 'no' or 'yes'>",
@@ -224,11 +235,14 @@ SYNTHESIS_FORMAT_REGISTRY: Dict[str, Dict[str, Any]] = {
                     "meta_question_type": "infoAccessibilityQAs_binary",
                 },
                 {
-                    "story_full": "<full conversation story>",
+                    "reasoning_trap_plan": "<brief plan: who joins/leaves at which turn and who misses the target fact>",
+                    "story_full": "<full conversation story, 250-450 words>",
                     "story_summary": "<brief summary>",
+                    "fact_question": "<specific target fact question>",
+                    "fact_answer": "<target fact answer (required for infoAccessibility*)>",
                     "question": "<list question, e.g. 'List all characters who know this info.'>",
-                    "correct_names": ["<name1>", "<name2>"],
-                    "wrong_names": ["<name3>", "<name4>"],
+                    "correct_names": ["<in-story participant 1>", "<in-story participant 2>"],
+                    "wrong_names": ["<in-story participant 3>", "<in-story participant 4>"],
                     "meta_id": "synthetic_002__infoAccessibilityQA_list__1",
                     "meta_question_type": "infoAccessibilityQA_list",
                 },
@@ -337,11 +351,13 @@ SOMBENCH_FORMAT_BY_QTYPE: Dict[str, Dict[str, Any]] = {
             "中文单选题（4 选项）：1 个正确答案 + 3 个干扰项，均为完整中文句子。"
         ),
         "complexity_hint": (
-            "故事为多主体中文叙事，句子用 ①②③ 编号；长文本约 600-800 汉字、"
-            "短文本约 300-400 汉字。问题针对某一主体的心理状态/信念/意图。"
+            "故事为多主体中文叙事，句子用 ①②③ 编号；长文本约 450-700 汉字、"
+            "短文本约 250-400 汉字（严格控制在 700 汉字以内，避免超出训练 prompt 长度上限）。"
+            "问题针对某一主体的心理状态/信念/意图。"
             "干扰项须是'跳过该认知操作时会选'的似是而非答案，不要明显荒谬。"
         ),
         "json_skeleton": {"questions": [{
+            "reasoning_trap_plan": "<简要规划信息边界、反直觉线索与各干扰项陷阱>",
             "story": "<以①②③编号的完整中文故事>",
             "question": "<中文问题>",
             "correct_answer": "<正确答案中文句>",
@@ -358,14 +374,16 @@ SOMBENCH_FORMAT_BY_QTYPE: Dict[str, Dict[str, Any]] = {
         "n_correct": "varies",
         "n_wrong": "variable",
         "description": (
-            "中文多选题（共 5 选项）：2-3 个正确答案 + 2-3 个干扰项，正确项总数 ≥2、"
-            "选项总数=5。要求选出所有满足条件的主体/陈述。"
+            "中文多选题（共 5 选项）：1-4 个正确答案 + 1-4 个干扰项，选项总数=5。"
+            "约 15%-20% 的题应设计为仅 1 个正确项，打破'多选必选多项'惯性。"
         ),
         "complexity_hint": (
-            "故事风格同 Q1（①②③编号、多主体）。问题为多选，常考察多个主体的"
-            "信念来源/视角差异等。每个干扰项都要对应一种具体的认知捷径错误。"
+            "故事风格同 Q1（①②③编号、多主体、450-700 汉字）。问题为多选，常考察多个主体的"
+            "信念来源/视角差异等。每项都必须能独立根据原文句子唯一判定真假，"
+            "干扰项要看似合理但严格在原文中缺少依据或与细节冲突，重点抑制过度多选（over-selection）。"
         ),
         "json_skeleton": {"questions": [{
+            "reasoning_trap_plan": "<逐项列出每个选项在原文中的成立或不成立依据>",
             "story": "<以①②③编号的完整中文故事>",
             "question": "<中文问题（多选）>",
             "correct_answers": ["<正确1>", "<正确2>"],
@@ -384,10 +402,12 @@ SOMBENCH_FORMAT_BY_QTYPE: Dict[str, Dict[str, Any]] = {
             "另两个判定自动作为干扰项。"
         ),
         "complexity_hint": (
-            "故事风格同 Q1（①②③编号、多主体）。给出故事 + 一条待判断的陈述；"
-            "正确答案是 是/否/无法确定 三者之一。'无法确定'用于故事信息不足以判定时。"
+            "故事风格同 Q1（①②③编号、多主体、450-700 汉字）。给出故事 + 一条待判断的陈述；"
+            "正确答案是 是/否/无法确定 三者之一。判为'是/否'时必须结合在场、传播链或矛盾推导出确定结论（防过度保守误选'无法确定'）；"
+            "判为'无法确定'时必须确实存在未封口信息渠道或隐藏动机（防过度脑补）。"
         ),
         "json_skeleton": {"questions": [{
+            "reasoning_trap_plan": "<说明决定 是/否/无法确定 的关键证据闭合或未封口条件>",
             "story": "<以①②③编号的完整中文故事>",
             "question": "请判断下面这一陈述（是 / 否 / 无法确定）：\n<待判断陈述>",
             "correct_verdict": "否",
@@ -417,6 +437,46 @@ SOMBENCH_FORMAT_BY_QTYPE: Dict[str, Dict[str, Any]] = {
             "meta_length_mode": "long",
         }]},
     },
+}
+
+SOMBENCH_Q3_CONTRASTIVE_FORMAT: Dict[str, Any] = {
+    "n_correct": 1,
+    "n_wrong": 2,
+    "description": (
+        "中文 Q3 反事实对照组：基于同一故事骨架生成 2-3 个最小修改变体（base / varA / varB），"
+        "每个变体只改动一句关键在场/传话/证据封口条件，使同一待判断陈述分别对应不同的结论（是 / 否 / 无法确定）。"
+    ),
+    "complexity_hint": (
+        "故事以 ①②③ 编号，450-700 汉字。variants 中至少包含 2 个不同结论（推荐 3 个变体分别对应 是、否、无法确定）；"
+        "变体之间仅修改决定信息边界的 1-2 个句子，其余人物、背景与待判断陈述尽量保持一致。"
+    ),
+    "json_skeleton": {"questions": [{
+        "reasoning_trap_plan": "<说明哪一句最小修改让答案在 是/否/无法确定 之间切换>",
+        "variants": [
+            {
+                "variant_tag": "base",
+                "story": "<以①②③编号的完整中文故事>",
+                "question": "请判断下面这一陈述（是 / 否 / 无法确定）：\n<待判断陈述>",
+                "correct_verdict": "是",
+            },
+            {
+                "variant_tag": "varA",
+                "story": "<仅修改关键信息边界后的故事>",
+                "question": "请判断下面这一陈述（是 / 否 / 无法确定）：\n<待判断陈述>",
+                "correct_verdict": "否",
+            },
+            {
+                "variant_tag": "varB",
+                "story": "<保留未封口信息渠道后的故事>",
+                "question": "请判断下面这一陈述（是 / 否 / 无法确定）：\n<待判断陈述>",
+                "correct_verdict": "无法确定",
+            },
+        ],
+        "meta_dim": "1.1.1",
+        "meta_perspective": "first_person",
+        "meta_domain": "<场景领域>",
+        "meta_length_mode": "long",
+    }]},
 }
 
 
@@ -856,7 +916,7 @@ _GROUNDED_DISTRACTOR_RULES = (
     "- Every option may mention ONLY people, objects, and events that appear in the story; never invent a new character, motive, defect, or event inside an option\n"
     "- Every option must be wrong because of a specific story fact, not because it introduces unsupported information (never let a distractor remain factually true under the narrative)\n"
     "- Match the certainty and hedging style across options: if one option expresses uncertainty, the others must use comparable epistemic framing\n"
-    "- Do NOT use 'cannot tell / pick one at random / 无法确定' as a meta-option unless testing strict physical occlusion/indistinguishability, and even then all 4 options must share the exact same sentence frame and length (0.80x-1.20x); NEVER bundle two independent claims into one option\n"
+    "- Do NOT use 'cannot tell / pick one at random / 无法确定' as a meta-option unless testing strict physical occlusion/indistinguishability (except SoMBench Q3 ternary verdict items where '无法确定' is a required verdict label), and even then all 4 options must share the exact same sentence frame and length (0.80x-1.20x); NEVER bundle two independent claims into one option\n"
     "- When synthesizing for a 4-choice MCQ dataset and a diagnosis report mentions binary ('Yes'/'No', 'True'/'False', '是'/'否') seed options, expand them into 4 distinct, parallel proposition/explanation options (1 correct answer + 3 distinct shortcut distractors) rather than outputting binary Yes/No choices"
 )
 
@@ -1072,6 +1132,7 @@ def build_stage2_generation_from_report_prompt(
     difficulty_weights: Optional[Dict[str, float]] = None,
     schedule_index: Optional[int] = None,
     sibling_questions: Optional[List[Dict[str, Any]]] = None,
+    sombench_q3_contrastive: bool = False,
 ) -> str:
     """构建从维度诊断报告合成新样本的 prompt
 
@@ -1092,7 +1153,10 @@ def build_stage2_generation_from_report_prompt(
     if dataset_name == "SoMBench":
         _sm_key = str((report.get("_meta") or {}).get("dimension") or report.get("dimension", ""))
         sm_dim, sm_qtype = _sombench_parse_dim(_sm_key)
-        fmt = SOMBENCH_FORMAT_BY_QTYPE.get(sm_qtype, SOMBENCH_FORMAT_BY_QTYPE["Q1"])
+        if sm_qtype == "Q3" and sombench_q3_contrastive:
+            fmt = SOMBENCH_Q3_CONTRASTIVE_FORMAT
+        else:
+            fmt = SOMBENCH_FORMAT_BY_QTYPE.get(sm_qtype, SOMBENCH_FORMAT_BY_QTYPE["Q1"])
     else:
         fmt = SYNTHESIS_FORMAT_REGISTRY.get(dataset_name)
         if dataset_name == "EmoBench":
@@ -1297,8 +1361,12 @@ def build_stage2_generation_from_report_prompt(
         _sm_dim = sm_dim  # 来自上面 _meta.dimension 的权威解析
         _SM_RULES = {
             "Q1": "输出 story/question + correct_answer + wrong_answer_1/2/3（共 4 选项，1 正 3 误）。",
-            "Q2": "输出 correct_answers（2-3 个正确）+ wrong_answers（2-3 个干扰），选项总数为 5，正确项 ≥2。",
-            "Q3": "只输出 correct_verdict（是/否/无法确定 之一），另两个判定自动作为干扰项，不要给 wrong_answer。",
+            "Q2": "输出 correct_answers（1-4 个正确）+ wrong_answers（1-4 个干扰），选项总数=5；其中允许并鼓励约 15%-20% 的题恰好只有 1 个正确项。",
+            "Q3": (
+                "输出 variants（2-3 个同骨架反事实变体，分别对应不同的 correct_verdict：是/否/无法确定）。"
+                if sombench_q3_contrastive
+                else "只输出 correct_verdict（是/否/无法确定 之一），另两个判定自动作为干扰项，不要给 wrong_answer。"
+            ),
             "Q4": "只输出 reference_points（3-8 条参考要点列表），不要任何 wrong_answer。",
         }
         format_specific_rules = _SM_RULES.get(sm_qtype, _SM_RULES["Q1"])
@@ -1318,7 +1386,7 @@ def build_stage2_generation_from_report_prompt(
         "difficulty_policy": policy,
     }, indent=2, ensure_ascii=False)
 
-    if dataset_name == "SoMBench" and sm_qtype == "Q3":
+    if dataset_name == "SoMBench" and sm_qtype == "Q3" and not sombench_q3_contrastive:
         verdict = ("是", "否", "无法确定")[variant_index % 3]
         skeleton = json.loads(json.dumps(fmt["json_skeleton"], ensure_ascii=False))
         skeleton["questions"][0]["correct_verdict"] = verdict

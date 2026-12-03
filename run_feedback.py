@@ -303,6 +303,7 @@ def run_pipeline(config_path: str):
                     gate_difficulties=gate_difficulties,
                     quality_reviewer=quality_reviewer,
                     review_difficulties=review_difficulties,
+                    sombench_q3_contrastive=bool(ds_info.get("sombench_q3_contrastive", False)),
                 )
                 if out_path:
                     with open(out_path, encoding="utf-8") as f:

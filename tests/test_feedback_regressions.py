@@ -2188,3 +2188,92 @@ def test_stage1_excludes_q4_q1_base_and_mislabeled_tombench_seeds(tmp_path):
     )
     loaded_tom = [json.loads(line) for line in (out_tom / "bad_cases.jsonl").read_text(encoding="utf-8").splitlines()]
     assert [c["sample_idx"] for c in loaded_tom] == [1]
+
+
+def test_stage3_validator_supports_hard_sombench_emobench_and_fantom():
+    from feedback.stage3_synthesis import FanToMQuestionFlat, SoMBenchQ3ContrastiveSet, SoMBenchQ3ContrastiveVariant
+
+    # SoMBench Q1 / Q2 (1-correct) / Q3 pass under difficulty="hard" without target_moment
+    assert _validate_synthesized_question({
+        "story": "①林深在会议室看到日程表更新。②唐宁提前离开。",
+        "question": "唐宁如何理解会议时间？",
+        "answer": {"correct_answers": ["仍按旧时间准备"], "wrong_answers": ["按新时间准备", "取消会议", "提前离职"]},
+        "meta": {"qtype": "Q1"},
+    }, "SoMBench", difficulty="hard") is None
+
+    assert _validate_synthesized_question({
+        "story": "①周砚写下备忘。②白璐未查看白板。",
+        "question": "以下哪些判断成立？（多选）",
+        "answer": {"correct_answers": ["周砚知道调整方案"], "wrong_answers": ["白璐看到调整", "会议提前", "材料丢失", "全员同意"]},
+        "meta": {"qtype": "Q2"},
+    }, "SoMBench", difficulty="hard") is None
+
+    assert _validate_synthesized_question({
+        "story": "①陈屿把钥匙放进抽屉。",
+        "question": "请判断：陈屿认为钥匙在抽屉。",
+        "answer": {"correct_answers": ["是"], "wrong_answers": ["否", "无法确定"]},
+        "meta": {"qtype": "Q3"},
+    }, "SoMBench", difficulty="hard") is None
+
+    assert _validate_synthesized_question({
+        "story": "①故事",
+        "question": "多选",
+        "answer": {"correct_answers": ["对1", "对2"], "wrong_answers": ["错1", "错2"]},
+        "meta": {"qtype": "Q2"},
+    }, "SoMBench", difficulty="hard") == "sombench_q2_requires_5_options_with_1_to_4_correct"
+
+    # EmoBench EU hard emotion requires 6 options (1+5); EA hard requires 4 options (1+3)
+    assert _validate_synthesized_question({
+        "story": "Miriam spent weeks preparing a prototype only for her teammate to claim credit.",
+        "question": "How does Miriam feel?",
+        "answer": {"correct_answers": ["Betrayed"], "wrong_answers": ["Angry", "Sad", "Ashamed", "Anxious", "Guilty"]},
+        "meta": {"subset": "emotional_understanding", "question_subtype": "emotion"},
+    }, "EmoBench", difficulty="hard") is None
+
+    assert _validate_synthesized_question({
+        "story": "Miriam spent weeks preparing a prototype.",
+        "question": "How does Miriam feel?",
+        "answer": {"correct_answers": ["Betrayed"], "wrong_answers": ["Angry", "Sad", "Ashamed"]},
+        "meta": {"subset": "emotional_understanding", "question_subtype": "emotion"},
+    }, "EmoBench", difficulty="hard") == "emobench_eu_emotion_hard_requires_6_options"
+
+    # FanToM schema preserves fact_question/fact_answer and rejects out-of-story wrong_names
+    fantom_item = FanToMQuestionFlat(
+        reasoning_trap_plan="Jonah leaves before Nadia reveals the code.",
+        story_full="Nadia: Welcome.\nJonah: Gotta step out.\n[Jonah leaves]\nNadia: The locker code is 4821.\nVictor: Got it.",
+        fact_question="What is the locker code?",
+        fact_answer="4821",
+        question="List all participants who know the locker code.",
+        correct_names=["Nadia", "Victor"],
+        wrong_names=["Jonah"],
+        meta_id="f1__infoAccessibilityQA_list__0",
+        meta_question_type="infoAccessibilityQA_list",
+    ).to_storage_dict()
+    assert fantom_item["meta"]["fact_question"] == "What is the locker code?"
+    assert fantom_item["meta"]["fact_answer"] == "4821"
+    assert _validate_synthesized_question(fantom_item, "FanToM", difficulty="hard") is None
+
+    bad_fantom = FanToMQuestionFlat(
+        story_full="Nadia: The locker code is 4821.\nVictor: Got it.",
+        fact_question="What is the locker code?",
+        fact_answer="4821",
+        question="List all participants who know the locker code.",
+        correct_names=["Nadia", "Victor"],
+        wrong_names=["GhostCharacter"],
+        meta_id="f2__infoAccessibilityQA_list__0",
+        meta_question_type="infoAccessibilityQA_list",
+    ).to_storage_dict()
+    assert _validate_synthesized_question(bad_fantom, "FanToM", difficulty="hard") == "fantom_list_option_name_absent_from_story"
+
+    # SoMBench Q3 contrastive set produces counterfactual_group_id rows
+    cset = SoMBenchQ3ContrastiveSet(
+        variants=[
+            SoMBenchQ3ContrastiveVariant(variant_tag="base", story="①原故事", question="判断", correct_verdict="是"),
+            SoMBenchQ3ContrastiveVariant(variant_tag="varA", story="①改写故事", question="判断", correct_verdict="否"),
+        ],
+        meta_dim="1.1.1",
+    )
+    crows = cset.to_storage_rows()
+    assert len(crows) == 2
+    assert len({r["meta"]["counterfactual_group_id"] for r in crows}) == 1
+    assert [r["answer"]["correct_answers"][0] for r in crows] == ["是", "否"]

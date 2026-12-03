@@ -226,6 +226,20 @@ def _find_option_grounding_issue(story: str, correct: List[str], wrong: List[str
     return None
 
 
+def _check_length_bias(correct_text: str, wrong_texts: List[str]) -> Optional[str]:
+    """Detect length bias where the correct option is disproportionately longer than distractors."""
+    if not correct_text or not wrong_texts:
+        return None
+    clen = len(correct_text)
+    max_w = max(len(w) for w in wrong_texts)
+    avg_w = sum(len(w) for w in wrong_texts) / len(wrong_texts)
+    is_cjk = bool(re.search(r"[\u4e00-\u9fff]", correct_text))
+    min_len_for_ratio = 10 if is_cjk else 24
+    if clen >= min_len_for_ratio and max_w > 0 and clen > 1.45 * max_w and clen > 1.65 * avg_w:
+        return "correct_option_significantly_longer_than_distractors_match_option_lengths"
+    return None
+
+
 def _validate_synthesized_question(
     q_dict: Dict[str, Any],
     dataset_name: str,
@@ -247,20 +261,23 @@ def _validate_synthesized_question(
         target_moment = str(
             q_dict.get("_target_moment") or q_dict.get("target_moment") or ""
         ).strip()
-        if not target_moment:
-            return "missing_target_moment"
-        story_compact = re.sub(r"\s+", " ", story).strip()
-        target_compact = re.sub(r"\s+", " ", target_moment).strip()
-        if not story_compact.endswith(target_compact):
-            return "story_continues_after_target_moment"
+        if dataset_name == "ToMBench" or target_moment:
+            if not target_moment:
+                return "missing_target_moment"
+            story_compact = re.sub(r"\s+", " ", story).strip()
+            target_compact = re.sub(r"\s+", " ", target_moment).strip()
+            if not story_compact.endswith(target_compact):
+                return "story_continues_after_target_moment"
         template_issue = _find_template_issue(story, q_dict)
         if template_issue:
             return template_issue
 
+    answer = q_dict.get("answer") or {}
+    correct = [str(x).strip() for x in (answer.get("correct_answers") or []) if str(x).strip()]
+    wrong = [str(x).strip() for x in (answer.get("wrong_answers") or []) if str(x).strip()]
+    meta = q_dict.get("meta") if isinstance(q_dict.get("meta"), dict) else {}
+
     if dataset_name == "ToMBench":
-        answer = q_dict.get("answer") or {}
-        correct = [str(x).strip() for x in (answer.get("correct_answers") or []) if str(x).strip()]
-        wrong = [str(x).strip() for x in (answer.get("wrong_answers") or []) if str(x).strip()]
         if len(correct) != 1 or len(wrong) != 3:
             return "tombench_requires_1_correct_and_3_wrong_options"
         if re.fullmatch(r"[A-D]", correct[0], re.IGNORECASE):
@@ -270,14 +287,11 @@ def _validate_synthesized_question(
         unique_opts = {opt.casefold() for opt in (correct + wrong)}
         if len(unique_opts) < 4:
             return "duplicate_answer_options"
-        clen = len(correct[0])
-        max_w = max(len(w) for w in wrong)
+        bias_issue = _check_length_bias(correct[0], wrong)
+        if bias_issue:
+            return bias_issue
         avg_w = sum(len(w) for w in wrong) / len(wrong)
-        is_cjk = bool(re.search(r"[\u4e00-\u9fff]", correct[0]))
-        min_len_for_ratio = 10 if is_cjk else 24
-        if clen >= min_len_for_ratio and max_w > 0 and clen > 1.45 * max_w and clen > 1.65 * avg_w:
-            return "correct_option_significantly_longer_than_distractors_match_option_lengths"
-        if _INDETERMINACY_META_RE.search(correct[0]) and avg_w > 0 and clen > 1.20 * avg_w:
+        if _INDETERMINACY_META_RE.search(correct[0]) and avg_w > 0 and len(correct[0]) > 1.20 * avg_w:
             return "indeterminacy_meta_option_longer_than_distractors"
         grounding_issue = _find_option_grounding_issue(story, correct, wrong)
         if grounding_issue:
@@ -285,6 +299,65 @@ def _validate_synthesized_question(
         structural_leak = _find_option_structural_leak(correct, wrong)
         if structural_leak:
             return structural_leak
+
+    elif dataset_name == "SoMBench":
+        qtype = str(meta.get("qtype") or "").strip()
+        if qtype == "Q1":
+            if len(correct) != 1 or len(wrong) != 3:
+                return "sombench_q1_requires_1_correct_and_3_wrong_options"
+            if len({opt.casefold() for opt in (correct + wrong)}) < 4:
+                return "duplicate_answer_options"
+            bias_issue = _check_length_bias(correct[0], wrong)
+            if bias_issue:
+                return bias_issue
+        elif qtype == "Q2":
+            if not (1 <= len(correct) <= 4) or len(wrong) < 1 or (len(correct) + len(wrong) != 5):
+                return "sombench_q2_requires_5_options_with_1_to_4_correct"
+            if len({opt.casefold() for opt in (correct + wrong)}) < 5:
+                return "duplicate_answer_options"
+        elif qtype == "Q3":
+            if len(correct) != 1 or correct[0] not in _SM_VERDICTS or len(wrong) != 2 or set(correct + wrong) != set(_SM_VERDICTS):
+                return "sombench_q3_requires_valid_ternary_verdict"
+        elif qtype == "Q4":
+            if len(correct) < 1:
+                return "sombench_q4_requires_reference_points"
+
+    elif dataset_name == "EmoBench":
+        if len(correct) != 1 or len(wrong) < 2:
+            return "emobench_requires_1_correct_and_at_least_2_wrong_options"
+        if len({opt.casefold() for opt in (correct + wrong)}) < 1 + len(wrong):
+            return "duplicate_answer_options"
+        subset = str(meta.get("subset") or "").strip()
+        subtype = str(meta.get("question_subtype") or "").strip()
+        if difficulty == "hard" and subset == "emotional_understanding" and subtype == "emotion" and len(wrong) != 5:
+            return "emobench_eu_emotion_hard_requires_6_options"
+        if difficulty == "hard" and (subtype == "cause" or subset == "emotional_application") and len(wrong) < 3:
+            return "emobench_hard_requires_4_options"
+        bias_issue = _check_length_bias(correct[0], wrong)
+        if bias_issue:
+            return bias_issue
+
+    elif dataset_name == "FanToM":
+        qtype = str(meta.get("question_type") or "").strip()
+        if qtype.startswith("answerability") and not str(meta.get("fact_question") or "").strip():
+            return "fantom_answerability_requires_fact_question"
+        if qtype.startswith("infoAccessibility") and (
+            not str(meta.get("fact_question") or "").strip()
+            or not str(meta.get("fact_answer") or "").strip()
+        ):
+            return "fantom_info_accessibility_requires_fact_question_and_answer"
+        if qtype in _FANTOM_LIST_TYPES:
+            if len(correct) < 1 or len(wrong) < 1:
+                return "fantom_list_requires_correct_and_wrong_names"
+            all_names = [n.casefold() for n in (correct + wrong)]
+            if len(set(all_names)) < len(all_names):
+                return "duplicate_answer_options"
+            for name in correct + wrong:
+                if not re.search(rf"\b{re.escape(name)}\b", story, re.IGNORECASE):
+                    return "fantom_list_option_name_absent_from_story"
+        elif qtype in _FANTOM_BINARY_TYPES:
+            if len(correct) != 1 or len(wrong) != 1 or correct[0].casefold() == wrong[0].casefold():
+                return "fantom_binary_requires_2_distinct_options"
 
     return None
 
@@ -442,6 +515,10 @@ class BigToMSynthesisOutput(BaseModel):
 
 # ---- EmoBench ----
 class EmoBenchQuestionFlat(BaseModel):
+    reasoning_trap_plan: str = Field(
+        default="",
+        description="Pre-drafting plan (stripped before storage): state emotional trigger, competing social duty/distractor trap, and why distractors stay plausible.",
+    )
     story_full: str = Field(description="Full story describing an emotional situation")
     question: str = Field(description="Question about emotion, cause, reaction, or action")
     correct_answer: str = Field(
@@ -515,6 +592,10 @@ class EmoBenchSynthesisOutput(BaseModel):
 class EmoBenchGroupedQuestionFlat(BaseModel):
     """One EU generation containing the emotion and cause subquestions."""
 
+    reasoning_trap_plan: str = Field(
+        default="",
+        description="Pre-drafting plan (stripped before storage): state trigger, appraisal conflict, and near-valence emotion distractors.",
+    )
     story_full: str
     emotion_question: str
     emotion_correct_answer: str
@@ -583,10 +664,22 @@ _FANTOM_LIST_TYPES = {"answerabilityQA_list", "infoAccessibilityQA_list"}
 
 
 class FanToMQuestionFlat(BaseModel):
+    reasoning_trap_plan: str = Field(
+        default="",
+        description="Pre-drafting plan (stripped before storage): track join/leave turns and asymmetric information access per participant.",
+    )
     story_full: str = Field(description="Full conversation story text with multiple speakers")
     story_summary: str = Field(
         default="",
         description="Brief summary of the story (can be empty string)"
+    )
+    fact_question: str = Field(
+        default="",
+        description="Target fact question (required for answerability* and infoAccessibility* types)"
+    )
+    fact_answer: str = Field(
+        default="",
+        description="Target fact answer (required for infoAccessibility* types)"
     )
     question: str = Field(
         description="Question about what a character knows or believes"
@@ -604,12 +697,12 @@ class FanToMQuestionFlat(BaseModel):
     correct_names: List[str] = Field(
         default_factory=list,
         description="For list types (answerabilityQA_list / infoAccessibilityQA_list): "
-                    "list of character names who CAN answer / DO know the info. "
+                    "list of character names IN the story who CAN answer / DO know the info. "
                     "For binary types: leave empty."
     )
     wrong_names: List[str] = Field(
         default_factory=list,
-        description="For list types: character names who CANNOT answer / do NOT know the info. "
+        description="For list types: other participant names IN the story who CANNOT answer / do NOT know the info. "
                     "For binary types: leave empty."
     )
     meta_id: str = Field(
@@ -635,16 +728,21 @@ class FanToMQuestionFlat(BaseModel):
                 "correct_answers": [self.correct_answer] if self.correct_answer else [],
                 "wrong_answers": [self.wrong_answer] if self.wrong_answer else [],
             }
+        meta = {
+            "id": self.meta_id,
+            "condition_type": "",
+            "dimension": [self.meta_question_type],
+            "question_type": self.meta_question_type,
+        }
+        if self.fact_question.strip():
+            meta["fact_question"] = self.fact_question.strip()
+        if self.fact_answer.strip():
+            meta["fact_answer"] = self.fact_answer.strip()
         return {
             "story": self.story_full,
             "question": self.question,
             "answer": answer,
-            "meta": {
-                "id": self.meta_id,
-                "condition_type": "",
-                "dimension": [self.meta_question_type],
-                "question_type": self.meta_question_type,
-            },
+            "meta": meta,
         }
 
 class FanToMSynthesisOutput(BaseModel):
@@ -738,6 +836,10 @@ def _sm_meta(meta_dim: str, perspective: str, domain: str,
 
 
 class SoMBenchQ1Flat(BaseModel):
+    reasoning_trap_plan: str = Field(
+        default="",
+        description="Pre-drafting plan (stripped before storage): state epistemic boundary, competing cue, and shortcut distractors.",
+    )
     story: str = Field(description="以①②③编号的完整中文故事")
     question: str = Field(description="中文问题")
     correct_answer: str = Field(description="正确答案中文句")
@@ -767,10 +869,14 @@ class SoMBenchQ1Output(BaseModel):
 
 
 class SoMBenchQ2Flat(BaseModel):
+    reasoning_trap_plan: str = Field(
+        default="",
+        description="Pre-drafting plan (stripped before storage): verify per-option textual grounding to prevent over-selection.",
+    )
     story: str = Field(description="以①②③编号的完整中文故事")
     question: str = Field(description="中文多选问题")
-    correct_answers: List[str] = Field(description="正确答案（≥2 个）")
-    wrong_answers: List[str] = Field(description="干扰项")
+    correct_answers: List[str] = Field(description="正确答案（1–4 个，与干扰项合计 5 项）")
+    wrong_answers: List[str] = Field(description="干扰项（1–4 个，与正确项合计 5 项）")
     meta_dim: str = Field(description="三级维度，如 1.1.1")
     meta_perspective: str = Field(default="third_person")
     meta_domain: str = Field(default="")
@@ -778,10 +884,6 @@ class SoMBenchQ2Flat(BaseModel):
 
     def to_storage_dict(self, synthesis_diagnosis=None) -> dict:
         correct = list(self.correct_answers or [])
-        if len(correct) < 2:
-            logger.warning(
-                f"SoMBench Q2 正确项 <2（{len(correct)}），会被反推成 mcq_single: dim={self.meta_dim}"
-            )
         return {
             "story": self.story,
             "question": self.question,
@@ -799,6 +901,10 @@ class SoMBenchQ2Output(BaseModel):
 
 
 class SoMBenchQ3Flat(BaseModel):
+    reasoning_trap_plan: str = Field(
+        default="",
+        description="Pre-drafting plan (stripped before storage): state whether evidence closes the verdict or leaves an unclosed gap.",
+    )
     story: str = Field(description="以①②③编号的完整中文故事")
     question: str = Field(description="判断题题面（含待判断陈述）")
     correct_verdict: str = Field(description="是 / 否 / 无法确定 之一")
@@ -823,6 +929,56 @@ class SoMBenchQ3Flat(BaseModel):
 
 class SoMBenchQ3Output(BaseModel):
     questions: List[SoMBenchQ3Flat]
+
+
+class SoMBenchQ3ContrastiveVariant(BaseModel):
+    variant_tag: str = Field(default="base", description="变体标签，如 base, varA, varB")
+    story: str = Field(description="以①②③编号的完整中文故事（同一故事骨架上的最小反事实修改）")
+    question: str = Field(description="判断题题面（含待判断陈述）")
+    correct_verdict: str = Field(description="是 / 否 / 无法确定 之一")
+
+
+class SoMBenchQ3ContrastiveSet(BaseModel):
+    """同一故事骨架的最小反事实 Q3 对照组（覆盖不同判定结论）。"""
+
+    reasoning_trap_plan: str = Field(
+        default="",
+        description="Pre-drafting plan (stripped before storage): state the minimal edit that flips the verdict across variants.",
+    )
+    variants: List[SoMBenchQ3ContrastiveVariant] = Field(min_length=2, max_length=3)
+    meta_dim: str = Field(description="三级维度，如 1.1.1")
+    meta_perspective: str = Field(default="third_person")
+    meta_domain: str = Field(default="")
+    meta_length_mode: str = Field(default="long")
+
+    def to_storage_rows(self) -> List[dict]:
+        group_id = f"sombench_q3_contrastive_{self.meta_dim}"
+        rows: List[dict] = []
+        for idx, var in enumerate(self.variants):
+            cv = str(var.correct_verdict).strip()
+            if cv not in _SM_VERDICTS:
+                cv = "无法确定"
+            wrong = [v for v in _SM_VERDICTS if v != cv]
+            meta = _sm_meta(
+                self.meta_dim,
+                self.meta_perspective,
+                self.meta_domain,
+                self.meta_length_mode,
+                "Q3",
+            )
+            meta["variant"] = str(var.variant_tag or f"var_{idx}").strip() or f"var_{idx}"
+            meta["counterfactual_group_id"] = group_id
+            rows.append({
+                "story": var.story,
+                "question": var.question,
+                "answer": {"correct_answers": [cv], "wrong_answers": wrong},
+                "meta": meta,
+            })
+        return rows
+
+
+class SoMBenchQ3ContrastiveOutput(BaseModel):
+    questions: List[SoMBenchQ3ContrastiveSet]
 
 
 class SoMBenchQ4Flat(BaseModel):
@@ -905,6 +1061,7 @@ def synthesize_from_reports(
     gate_log_file: Optional[Path] = None,
     quality_reviewer: Optional[Any] = None,
     review_difficulties: Tuple[str, ...] = ("hard",),
+    sombench_q3_contrastive: bool = False,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """从维度级诊断报告合成新样本，每份报告生成 samples_per_report 条题目。
 
@@ -945,6 +1102,8 @@ def synthesize_from_reports(
         rep = reports[r_idx]
         key = str((rep.get("_meta") or {}).get("dimension") or rep.get("dimension", ""))
         _dim, qtype = _sombench_parse_dim(key)
+        if qtype == "Q3" and sombench_q3_contrastive:
+            return SoMBenchQ3ContrastiveOutput
         return SOMBENCH_SCHEMA_BY_QTYPE.get(qtype, SoMBenchQ1Output)
 
     total_target = len(reports) * samples_per_report
@@ -1016,6 +1175,7 @@ def synthesize_from_reports(
                     target_difficulty=target_difficulty,
                     difficulty_weights=difficulty_weights,
                     schedule_index=r_idx * samples_per_report + s_idx,
+                    sombench_q3_contrastive=sombench_q3_contrastive,
                 )
                 if siblings:
                     prompt_kwargs["sibling_questions"] = siblings
@@ -1408,6 +1568,7 @@ def run_stage3_synthesis(
     gate_difficulties: Tuple[str, ...] = ("hard",),
     quality_reviewer: Optional[Any] = None,
     review_difficulties: Tuple[str, ...] = ("hard",),
+    sombench_q3_contrastive: bool = False,
 ) -> Optional[Path]:
     """从维度诊断报告（dimension_reports.jsonl）生成并保存原始候选数据
 
@@ -1491,6 +1652,7 @@ def run_stage3_synthesis(
         ),
         quality_reviewer=quality_reviewer,
         review_difficulties=review_difficulties,
+        sombench_q3_contrastive=sombench_q3_contrastive,
     )
     if difficulty_gate is not None:
         logger.info(f"  难度闸门（{difficulty_gate.model_name} pass@{difficulty_gate.k}）拒绝 {stats.get('difficulty_gate_rejected', 0)} 次")
