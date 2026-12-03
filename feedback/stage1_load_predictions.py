@@ -71,8 +71,9 @@ def _find_prediction_file(results_root: Path, dataset_name: str, model: str, exp
     base = results_root / dataset_name / model
     if not base.exists():
         return None
-    if exp:
-        tag = exp if exp.startswith("exp_") else f"exp_{exp}"
+    if exp is not None and str(exp) != "":
+        exp_str = str(exp)
+        tag = exp_str if exp_str.startswith("exp_") else f"exp_{exp_str}"
         pred = base / tag / "prediction.jsonl"
         return pred if pred.exists() else None
     # 自动取最新

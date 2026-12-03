@@ -26,6 +26,9 @@ ReviewDefectCategory = Literal[
     "old_template_or_parable",
     "sibling_isomorphism",
     "cognitive_operation_mismatch",
+    "emobench_paired_and_valence",
+    "sombench_verdict_and_grounding",
+    "fantom_participant_access",
 ]
 
 _DEFAULT_REVIEW_TEMPERATURE = 0.2

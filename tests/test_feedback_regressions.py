@@ -2463,3 +2463,23 @@ def test_emobench_grouped_end_to_end_gate_reviewer_re_gate_and_lsh(monkeypatch, 
     assert len(passed) == 0
     assert len(dropped) == 2
     assert "group_member_leaked" in dropped[1]["_drop_reason"]
+
+
+def test_review_defect_category_accepts_dataset_specific_tags():
+    from feedback.quality_reviewer import QualityReviewDecision, build_quality_review_prompt
+
+    for dataset, tag in [
+        ("EmoBench", "emobench_paired_and_valence"),
+        ("SoMBench", "sombench_verdict_and_grounding"),
+        ("FanToM", "fantom_participant_access"),
+    ]:
+        decision = QualityReviewDecision(
+            decision="reject",
+            defect_categories=[tag],
+            issues=["Dataset-specific defect detected"],
+            revision_guidance="Fix the dataset-specific defect",
+            summary="Rejected due to dataset-specific defect.",
+        )
+        assert decision.defect_categories == [tag]
+        prompt = build_quality_review_prompt({"question": "Q", "story": "S"}, {}, dataset)
+        assert tag in prompt
