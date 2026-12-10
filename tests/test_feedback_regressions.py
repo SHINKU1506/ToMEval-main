@@ -1786,8 +1786,8 @@ def test_quality_reviewer_prompt_normalization_and_fail_modes(monkeypatch):
     assert "PLAN_MARKER_256" in seen_prompts[0]
     assert "ROLLOUT_TAIL_WATCH" in seen_prompts[0]
     assert "SIBLING_PLAN_0" in seen_prompts[0]
-    assert "Calibration Bar" in seen_prompts[0]
-    assert "advisory blueprint" in seen_prompts[0]
+    assert "Scope of Report Constraints" in seen_prompts[0]
+    assert "Report Design Blueprint" in seen_prompts[0]
 
     # Empty response respects fail_open=False vs fail_open=True
     monkeypatch.setattr(qr.runner, "create_llm_client", lambda cfg: FakeReviewerClient([SimpleNamespace(content=None)]))
