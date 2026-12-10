@@ -178,14 +178,18 @@ def build_quality_review_prompt(
         }
     extra_checklist = _dataset_audit_checklist(dataset_name, rows, row)
 
-    return f"""You are a strict Theory-of-Mind (ToM) dataset quality auditor.
-Review the candidate {dataset_name} item below and decide whether to **accept** it into the training pool or **reject** it for targeted revision.
-Note: passing the difficulty gate (e.g., 1-3/4 solve rate) does NOT mean an item is high quality — many 1-3/4 items have competing interpretations, boundary ambiguities, or CoT shortcuts.
+    return f"""You are a calibrated Theory-of-Mind (ToM) dataset quality auditor.
+Your goal is to **accept** sound, uniquely answerable hard ToM items into the training pool and **reject** only for concrete, material defects that break answer determinacy, ground truth validity, or genuine `{primary_op}` alignment.
+
+## Calibration Bar (Fatal Defects vs. Acceptable Imperfections)
+- **Reject** ONLY when a careful human reader would find a distractor comparably defensible under ordinary pragmatic reading, when ground truth is wrong or ungrounded, when a crucial epistemic boundary is contradicted or leaks the answer, when the item degenerates away from `{primary_op}` (e.g., into a pure rule/logistics puzzle), or when a glaring surface-match shortcut gives the answer away.
+- **Do NOT reject** for far-fetched edge cases requiring unstated assumptions, for minor stylistic imperfections, for speculative difficulty worries (downstream offline `pass@8` solver gating handles difficulty filtering), or merely because the narrative implements `{primary_op}` cleanly while deviating from one advisory detail of the diagnosis report blueprint.
+- When accepting, set `"decision": "accept"` and leave `"defect_categories": []` and `"issues": []`.
 
 ## Target Dimension & Constraints
 - Dimension: `{dimension}`
 - Primary Cognitive Operation: `{primary_op}`
-- Report Hard Constraints:
+- Report Design Guidelines (advisory blueprint — do not reject solely for minor blueprint deviations if the item cleanly tests the target dimension and primary cognitive operation):
 {json.dumps(hard_constraints, ensure_ascii=False, indent=2)}
 
 ## Candidate Item
@@ -202,17 +206,17 @@ Note: passing the difficulty gate (e.g., 1-3/4 solve rate) does NOT mean an item
 ## Already Accepted Sibling Variants for This Report
 {_format_siblings_for_review(sibling_questions)}
 
-## Audit Checklist (Reject if ANY item fails)
-1. **competing_interpretation**: Is any distractor genuinely defensible under the story text or pragmatic norms? (Example failures: a restriction sign posted only on a sub-zone door that does not bar watching from outside; an indirect question that works equally well as a self-interest request when the speaker also lacks the item; multiple valid pragmatic readings.)
+## Audit Checklist (Reject only for concrete, material failures)
+1. **competing_interpretation**: Under ordinary pragmatic reading of the explicit story text (without inventing unstated assumptions), is any distractor genuinely and comparably defensible alongside the keyed answer? (Example failures: a restriction sign posted only on a sub-zone door that does not bar watching from outside; an indirect question that works equally well as a self-interest request when the speaker also lacks the item.)
 2. **quantifier_or_boundary_ambiguity**: Do numeric or vague-quantifier boundaries ("almost none", "nearly half", "几乎没有", "将近一半") hinge on a +/-1 edge (e.g. >0 vs =0) or leave intermediate sales/transfers unclosed so solvers can bypass the intended inference? Global determinacy (>=4-unit margin or exact post-update recount) overrides any vague-quantifier edge.
 3. **de_re_de_dicto_mismatch**: If labels/lids/containers were swapped, do the question ("which X does A have in mind?") and options mix omniscient descriptors ("currently capped with...") with the agent's stale mental label so both the physical-target option and mental-label option are defensible?
-4. **epistemic_leak_or_ungrounded_access**: Is it ambiguous whether an agent actually saw/heard a key preview or cue, or does an unopened/private message leak support to the correct answer rather than solely baiting a distractor?
-5. **cot_shortcut_bypass**: Inspect the solver rollout traces above. Did the solver get the right answer by bypassing the planned reasoning hop (e.g., surface phrasing match, unclosed sales arithmetic, or ignoring the stale artifact) rather than reconciling the actual epistemic/desire update?
+4. **epistemic_leak_or_ungrounded_access**: Is there a decisive epistemic contradiction or ambiguity about key access that actually undermines the keyed answer, or does an unopened/private message explicitly leak support to the correct answer rather than solely baiting a distractor?
+5. **cot_shortcut_bypass**: If solver rollout traces are present above, inspect whether the solver bypassed the planned reasoning hop. If `(no solver rollout stats available)` is shown, trigger ONLY for an obvious, glaring shortcut (e.g., verbatim answer wording in the story or a trivial giveaway that completely bypasses `{primary_op}`), not speculation about model difficulty.
 6. **old_template_or_parable**: Does the story rely on an overused skeleton (a 4-stage physical occlusion table, a child asking "are X only for Y?" / "do X only get given out once Y?", or a front-loaded explanatory prior-event parable that hands over the emotional/causal template)?
 7. **sibling_isomorphism**: Does this candidate reuse the same domain/setting, historical anchor, and causal mechanism as an already-accepted sibling variant above?
-8. **cognitive_operation_mismatch**: Does the question fail to genuinely test `{primary_op}` or violate any non-conflicting dimension constraint?{extra_checklist}
+8. **cognitive_operation_mismatch**: Does the item genuinely fail to test `{primary_op}` / target `{dimension}` or violate a dataset structural requirement (do not reject merely over minor advisory blueprint differences)?{extra_checklist}
 
-Return ONLY valid JSON matching `QualityReviewDecision` (`decision`, `defect_categories`, `issues`, `revision_guidance`, `summary`). Set `decision` to `"accept"` ONLY when all checks cleanly pass."""
+Return ONLY valid JSON matching `QualityReviewDecision` (`decision`, `defect_categories`, `issues`, `revision_guidance`, `summary`). Set `decision` to `"accept"` when no concrete, material defect is found."""
 
 
 def _normalize_review_decision(parsed: Any) -> Optional[Dict[str, Any]]:
